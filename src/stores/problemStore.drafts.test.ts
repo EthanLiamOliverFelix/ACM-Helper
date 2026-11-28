@@ -22,6 +22,77 @@ beforeEach(() => {
 afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
 
 describe('problem draft creation workflow', () => {
+  it.each(['catalog', 'explorer'] as const)('reuses the same file tab when opening from %s first', async first => {
+    const workbench = useWorkbenchStore()
+    const store = useProblemStore()
+    const path = 'F:/solutions/P1596 Lake Counting.cpp'
+    const file = { platform: 'luogu' as const, problemId: problem.id, title: problem.title, path, language: 'cpp' as const, createdAt: 0, unbound: false, statementMarkdown: '' }
+    mocks.invoke.mockImplementation(async command => {
+      if (command === 'load_problem_draft') return { path, code: 'saved code' }
+      if (command === 'read_workspace_file') return 'saved code'
+    })
+    if (first === 'catalog') await workbench.openProblem({ ...problem })
+    else await workbench.openDraftFile(file)
+    store.updateCode('unsaved edits')
+
+    if (first === 'catalog') await workbench.openDraftFile({ ...file, path: path.toUpperCase().replace(/\//g, '\\') })
+    else await workbench.openProblem({ ...problem })
+
+    expect(workbench.groups.flatMap(group => group.tabs)).toHaveLength(1)
+    expect(workbench.activeTab?.title).toBe('P1596 Lake Counting.cpp')
+    expect(store.currentCode).toBe('unsaved edits')
+    expect(store.draftDirty).toBe(true)
+  })
+
+  it('keeps different files bound to the same problem as separate tabs', async () => {
+    const workbench = useWorkbenchStore()
+    const file = { platform: 'luogu' as const, problemId: problem.id, title: problem.title, language: 'cpp' as const, createdAt: 0, unbound: false, statementMarkdown: '' }
+    mocks.invoke.mockImplementation(async (command, args) => command === 'read_workspace_file' ? args.path : undefined)
+    await workbench.openDraftFile({ ...file, path: 'F:/solutions/a.cpp' })
+    await workbench.openDraftFile({ ...file, path: 'F:/solutions/b.cpp' })
+    expect(workbench.groups[0].tabs.map(tab => tab.title)).toEqual(['a.cpp', 'b.cpp'])
+  })
+
+  it('associates the newly saved file with the already open catalog tab', async () => {
+    const workbench = useWorkbenchStore()
+    const store = useProblemStore()
+    await workbench.openProblem({ ...problem })
+    store.updateCode('new draft')
+    await vi.advanceTimersByTimeAsync(500)
+    const path = store.draftPath
+    expect(path).toBeTruthy()
+    const original = workbench.activeTab
+    await workbench.openDraftFile({
+      platform: 'luogu', problemId: problem.id, title: problem.title, path, language: 'cpp', createdAt: 0, unbound: false, statementMarkdown: '',
+    })
+    expect(workbench.activeTab).toBe(original)
+    expect(workbench.groups[0].tabs).toHaveLength(1)
+    expect(workbench.activeTab?.title).toBe('P1596.cpp')
+  })
+
+  it('reconciles old saved tabs for a single physical file on restore', async () => {
+    const workbench = useWorkbenchStore()
+    const path = 'F:/solutions/P1596.cpp'
+    const file = { platform: 'luogu' as const, problemId: problem.id, title: problem.title, path, language: 'cpp' as const, createdAt: 0, unbound: false, statementMarkdown: '' }
+    const context = { platform: 'luogu' as const, problemId: problem.id, title: problem.title, language: 'cpp' as const }
+    const group = workbench.groups[0]
+    group.tabs = [
+      { id: 'catalog', kind: 'code', title: 'Lake Counting.cpp', context: { ...context, kind: 'problem', contextId: 'problem:luogu:P1596' } },
+      { id: 'explorer', kind: 'code', title: 'P1596.cpp', context: { ...context, kind: 'local-file', contextId: 'file:p1596', path } },
+    ]
+    group.activeTabId = 'catalog'
+    mocks.invoke.mockImplementation(async command => {
+      if (command === 'load_problem_draft') return { path, code: 'saved code' }
+      if (command === 'get_workspace_draft_info') return file
+      if (command === 'read_workspace_file') return 'saved code'
+      if (command === 'list_drafts') return []
+    })
+    await workbench.restore()
+    expect(group.tabs.map(tab => tab.id)).toEqual(['explorer'])
+    expect(workbench.activeTab?.title).toBe('P1596.cpp')
+    expect(useProblemStore().currentCode).toBe('saved code')
+  })
+
   it('activates an already opened code tab without showing a loading placeholder', async () => {
     const workbench = useWorkbenchStore()
     const store = useProblemStore()

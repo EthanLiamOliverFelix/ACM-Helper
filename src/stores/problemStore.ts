@@ -572,10 +572,10 @@ export const useProblemStore = defineStore('problem', () => {
     void saveDataCenterValue('show-problem-tags', showProblemTags.value)
   }
 
-  function queueWorkspaceTransition(operation: () => Promise<void>) {
+  function queueWorkspaceTransition<T>(operation: () => Promise<T>) {
     workspaceTransitionCount++
     const next = workspaceTransition.then(operation, operation).finally(() => { workspaceTransitionCount-- })
-    workspaceTransition = next.catch(() => undefined)
+    workspaceTransition = next.then(() => undefined, () => undefined)
     return next
   }
 
@@ -1532,9 +1532,9 @@ export const useProblemStore = defineStore('problem', () => {
   }
 
   async function selectProblem(problem: Problem, options: { waitForDetail?: boolean } = {}) {
-    if (options.waitForDetail === false && tryActivateCachedWorkspace({ platform: problem.platform, problemId: problem.id, language: currentLanguage.value })) return
+    if (options.waitForDetail === false && tryActivateCachedWorkspace({ platform: problem.platform, problemId: problem.id, language: currentLanguage.value })) return draftPath.value
     if (debugSession.value?.sessionId) await stopDebugSession()
-    await queueWorkspaceTransition(async () => {
+    const path = await queueWorkspaceTransition(async () => {
       if (saveTimer) clearTimeout(saveTimer)
       if (currentProblem.value) void persistDraft(true).catch(e => { error.value = String(e) })
       captureWorkspace()
@@ -1555,10 +1555,13 @@ export const useProblemStore = defineStore('problem', () => {
       }
       captureWorkspace()
       if (options.waitForDetail === false) scheduleWorkspaceDetails(problem)
+      return draftPath.value
     })
-    if (options.waitForDetail === false) return
-    await fetchProblemDetail(problem)
-    if (isCurrentProblem(problem)) loadTestCases(problem)
+    if (options.waitForDetail !== false) {
+      await fetchProblemDetail(problem)
+      if (isCurrentProblem(problem)) loadTestCases(problem)
+    }
+    return path
   }
 
   function updateCode(code: string) {

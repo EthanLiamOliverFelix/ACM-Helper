@@ -48,6 +48,15 @@ export interface EditorGroupState {
   activeTabId: string | null
 }
 
+function codeTabForPath(groups: EditorGroupState[], path: string, except?: WorkbenchTab) {
+  const key = textPathKey(path)
+  for (const group of groups) {
+    const tab = group.tabs.find(item => item !== except && item.kind === 'code'
+      && item.context?.path && textPathKey(item.context.path) === key)
+    if (tab) return { group, tab }
+  }
+}
+
 /** Return the object as stored by Vue so later loading updates stay reactive. */
 export function upsertWorkbenchTab(group: EditorGroupState, tab: WorkbenchTab) {
   const existing = group.tabs.find(item => item.id === tab.id)
@@ -205,7 +214,7 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     if (!problem) return null
     return {
       kind: store.draftPath ? 'local-file' : 'problem',
-      contextId: store.draftPath ? `file:${store.draftPath.toLowerCase()}` : `problem:${problem.platform}:${problem.id.toUpperCase()}`,
+      contextId: store.draftPath ? `file:${textPathKey(store.draftPath)}` : `problem:${problem.platform}:${problem.id.toUpperCase()}`,
       platform: problem.platform,
       problemId: problem.id,
       title: problem.title,
@@ -275,6 +284,48 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     return mountedTab
   }
 
+  function attachCodeTabPath(tab: WorkbenchTab, path: string) {
+    if (!tab.context || !path) return tab
+    const currentGroup = groups.find(group => group.tabs.includes(tab))
+    if (!currentGroup) return tab
+    const existing = codeTabForPath(groups, path, tab)
+    const keep = existing?.tab ?? tab
+    keep.context!.path = path
+    keep.title = path.split(/[\\/]/).pop() || keep.title
+    if (!tab.loading && !tab.loadError) keep.loadError = undefined
+    if (!existing) return keep
+
+    const wasActive = currentGroup.activeTabId === tab.id
+    const index = currentGroup.tabs.indexOf(tab)
+    currentGroup.tabs.splice(index, 1)
+    if (wasActive) {
+      currentGroup.activeTabId = existing.group === currentGroup
+        ? keep.id : currentGroup.tabs[Math.min(index, currentGroup.tabs.length - 1)]?.id ?? null
+      if (activeGroupId.value === currentGroup.id) {
+        activeGroupId.value = existing.group.id
+        existing.group.activeTabId = keep.id
+      }
+    }
+    if (!currentGroup.tabs.length && groups.length > 1) {
+      groups.splice(groups.indexOf(currentGroup), 1)
+      layoutTree.value = removeLayoutGroup(layoutTree.value, currentGroup.id) ?? { type: 'group', groupId: existing.group.id }
+    }
+    return keep
+  }
+
+  const problemStore = useProblemStore()
+  watch(() => problemStore.draftPath, path => {
+    const tab = activeTab.value
+    const context = tab?.context
+    if (path && tab?.kind === 'code' && !tab.loading && !tab.loadError && context && !context.path
+      && context.platform === problemStore.currentProblem?.platform
+      && context.problemId.toUpperCase() === problemStore.currentProblem.id.toUpperCase()
+      && context.language === problemStore.currentLanguage) {
+      const resolved = attachCodeTabPath(tab, path)
+      if (resolved.context) queueFollowingTabs(resolved.context)
+    }
+  })
+
   function openTextFile(path: string) {
     const id = `text:${textPathKey(path)}`
     const existing = groups.find(group => group.tabs.some(tab => tab.id === id))
@@ -285,6 +336,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   function openCurrentCode() {
     const context = contextFromCurrent()
     if (!context) return
+    const existing = context.path && codeTabForPath(groups, context.path)
+    if (existing) { void activateTab(existing.group.id, existing.tab.id); return }
     const group = groups[0]
     addTab(group, { id: `code:${context.contextId}:${context.language}`, kind: 'code', title: `${context.title}.${context.language === 'cpp' ? 'cpp' : context.language === 'python' ? 'py' : 'java'}`, context })
     void syncFollowingTabs(context)
@@ -295,10 +348,21 @@ export const useWorkbenchStore = defineStore('workbench', () => {
    * then hydrate its editor/statement content in the background.
    */
   async function openProblem(problem: Problem) {
-    const requestSequence = ++activationSequence
     const context = contextFromProblem(problem)
+    const id = `code:${context.contextId}:${context.language}`
+    const existing = groups.find(group => group.tabs.some(tab => tab.id === id && !tab.loading && !tab.loadError))
+    if (existing) { await activateTab(existing.id, id); return }
+    const current = problemStore.currentProblem
+    if (current?.platform === context.platform && current.id.toUpperCase() === context.problemId.toUpperCase() && problemStore.draftPath) {
+      const currentFile = codeTabForPath(groups, problemStore.draftPath)
+      if (currentFile && !currentFile.tab.loading && !currentFile.tab.loadError) {
+        await activateTab(currentFile.group.id, currentFile.tab.id)
+        return
+      }
+    }
+    const requestSequence = ++activationSequence
     const codeTab: WorkbenchTab = {
-      id: `code:${context.contextId}:${context.language}`,
+      id,
       kind: 'code',
       title: `${context.title}.${context.language === 'cpp' ? 'cpp' : context.language === 'python' ? 'py' : 'java'}`,
       context,
@@ -315,13 +379,14 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     try {
       // Code/draft hydration is fast and belongs to navigation. The remote
       // statement continues in the background so it cannot block another tab.
-      await useProblemStore().selectProblem(problem, { waitForDetail: false })
+      const path = await problemStore.selectProblem(problem, { waitForDetail: false })
       mountedCodeTab.loading = false
+      const resolved = attachCodeTabPath(mountedCodeTab, path)
       if (requestSequence === activationSequence) {
         for (const follower of followerTabs) {
           if (follower.context?.contextId === context.contextId) follower.loading = false
         }
-        await syncFollowingTabs(context)
+        await syncFollowingTabs(resolved.context ?? context)
       }
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause)
@@ -337,18 +402,15 @@ export const useWorkbenchStore = defineStore('workbench', () => {
   }
 
   async function openDraftFile(file: DraftFileInfo) {
-    const existing = groups.find(group => group.tabs.some(tab => tab.kind === 'code'
-      && tab.context?.path?.replace(/\\/g, '/').toLowerCase() === file.path.replace(/\\/g, '/').toLowerCase()
-      && tab.context.language === file.language && !tab.loading && !tab.loadError))
-    if (existing) {
-      const tab = existing.tabs.find(tab => tab.kind === 'code' && tab.context?.path?.replace(/\\/g, '/').toLowerCase() === file.path.replace(/\\/g, '/').toLowerCase() && tab.context.language === file.language)!
-      await activateTab(existing.id, tab.id)
+    const existing = codeTabForPath(groups, file.path)
+    if (existing && !existing.tab.loading && !existing.tab.loadError) {
+      await activateTab(existing.group.id, existing.tab.id)
       return
     }
     const requestSequence = ++activationSequence
     const context: WorkbenchContextRef = {
       kind: 'local-file',
-      contextId: `file:${file.path.toLowerCase()}`,
+      contextId: `file:${textPathKey(file.path)}`,
       platform: file.platform,
       problemId: file.problemId,
       title: file.title || file.problemId,
@@ -372,11 +434,12 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     try {
       await useProblemStore().openDraftFile(file)
       mountedTab.loading = false
+      const resolved = attachCodeTabPath(mountedTab, file.path)
       if (requestSequence === activationSequence) {
         for (const follower of followerTabs) {
           if (follower.context?.contextId === context.contextId) follower.loading = false
         }
-        await syncFollowingTabs(context)
+        await syncFollowingTabs(resolved.context ?? context)
       }
     } catch (cause) {
       mountedTab.loading = false
@@ -401,7 +464,8 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     tab.id = `code:${tab.context.contextId}:${language}`
     tab.title = `${tab.context.title}.${language === 'cpp' ? 'cpp' : language === 'python' ? 'py' : 'java'}`
     group!.activeTabId = tab.id
-    queueFollowingTabs(tab.context)
+    const resolved = attachCodeTabPath(tab, store.draftPath)
+    if (resolved.context) queueFollowingTabs(resolved.context)
   }
 
   function openStatement() {
@@ -463,12 +527,12 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     const sequence = ++activationSequence
     const store = useProblemStore()
     const sameProblem = store.currentProblem?.platform === context.platform && store.currentProblem?.id === context.problemId
-    const samePath = !context.path || store.draftPath.toLowerCase() === context.path.toLowerCase()
-    if (sameProblem && samePath && store.currentLanguage === context.language) return true
+    const sameDocument = context.path ? textPathKey(store.draftPath) === textPathKey(context.path) : sameProblem
+    if (sameDocument && store.currentLanguage === context.language) return true
     if (store.tryActivateCachedWorkspace(context)) return true
-    if (context.kind === 'local-file' && context.path) {
+    if (context.path) {
       if (!store.draftFiles.length) await store.loadDraftFiles()
-      const file = store.draftFiles.find(item => item.path.toLowerCase() === context.path!.toLowerCase())
+      const file = store.draftFiles.find(item => textPathKey(item.path) === textPathKey(context.path!))
         ?? await invoke<DraftFileInfo>('get_workspace_draft_info', { path: context.path })
       if (file) {
         const textFiles = useTextFileStore()
@@ -505,7 +569,10 @@ export const useWorkbenchStore = defineStore('workbench', () => {
     try {
       const isCurrent = await activateContext(tab.context)
       if (!isCurrent) return
-      if (tab.kind === 'code' && tab.context) queueFollowingTabs(tab.context)
+      if (tab.kind === 'code' && tab.context) {
+        const resolved = attachCodeTabPath(tab, store.draftPath)
+        if (resolved.context) queueFollowingTabs(resolved.context)
+      }
       if (tab.kind === 'problem-note' && store.currentProblem) await useNoteStore().openProblemNote(store.currentProblem)
     } catch (cause) {
       tab.loadError = cause instanceof Error ? cause.message : String(cause)
@@ -654,11 +721,38 @@ export const useWorkbenchStore = defineStore('workbench', () => {
 
   async function restore() {
     restoring.value = true
+    let reconciled = false
     try {
+      // Older workbench snapshots could store a pathless catalog tab next to
+      // a file tab. Resolve only candidates that might represent a duplicate.
+      const sequence = activationSequence
+      const contexts = groups.flatMap(group => group.tabs).filter(tab => tab.kind === 'code' && tab.context)
+      for (const tab of contexts) {
+        if (sequence !== activationSequence) return
+        const context = tab.context!
+        let path = context.path
+        if (!path && contexts.some(other => other.context?.path && other.context.platform === context.platform
+          && other.context.problemId.toUpperCase() === context.problemId.toUpperCase()
+          && other.context.language === context.language)) {
+          const draft = await invoke<{ path: string } | null>('load_problem_draft', {
+            platform: context.platform, problemId: context.problemId, language: context.language,
+          }).catch(() => null)
+          if (sequence !== activationSequence) return
+          path = draft?.path
+        }
+        if (path) {
+          const wasPathless = !context.path
+          const resolved = attachCodeTabPath(tab, path)
+          reconciled ||= resolved !== tab || wasPathless
+        }
+      }
       const group = groups.find(item => item.id === activeGroupId.value) ?? groups[0]
       const tab = group.tabs.find(item => item.id === group.activeTabId) ?? group.tabs[0]
       if (tab) await activateTab(group.id, tab.id)
-    } finally { restoring.value = false }
+    } finally {
+      restoring.value = false
+      if (reconciled) queueSave()
+    }
   }
 
   return { terminalVisible, terminalRequest, terminalRunMode, terminalRunning, openTerminal, activity, runnerTool, sidebarVisible, sidebarWidth, noteSidebarWidth, bottomPanelHeight, splitRatio, activeGroupId, groups, activeGroup, activeTab, activeContext, layoutTree,

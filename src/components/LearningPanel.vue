@@ -15,7 +15,6 @@ const ai = useAiStore()
 const problemStore = useProblemStore()
 const problemSets = useProblemSetStore()
 const levels = computed(() => [...new Set(SKILL_TREE.map((skill) => skill.level))].sort((a, b) => a - b))
-const generatingSkillId = ref<string | null>(null)
 const planError = ref('')
 const planImportNotice = ref('')
 const selectedPageIndex = ref(0)
@@ -30,41 +29,36 @@ const selectedPlanProgress = computed(() => {
   return { solved: selectedPlanProblems.value.filter((problem) => learning.isSolved(`${problem.platform}:${problem.id}`)).length, total: selectedPlanProblems.value.length }
 })
 
-watch(() => learning.selectedSkillId, () => {
-  selectedPageIndex.value = Math.max(0, selectedPlans.value.length - 1)
-  planImportNotice.value = ''
-})
+function canOpenPlan(skill: SkillNode) {
+  return learning.plansFor(skill.id).length > 0 || learning.statusOf(skill) === 'mastered'
+}
+
+watch([() => learning.selectedSkillId, () => selectedPlans.value.length], ([skillId, pageCount], [previousSkillId, previousPageCount]) => {
+  const lastPageIndex = Math.max(0, pageCount - 1)
+  const changedSkill = skillId !== previousSkillId
+  selectedPageIndex.value = changedSkill || pageCount > (previousPageCount ?? 0)
+    ? lastPageIndex
+    : Math.min(selectedPageIndex.value, lastPageIndex)
+  if (changedSkill) planImportNotice.value = ''
+}, { immediate: true })
 
 async function handleSkill(skill: SkillNode) {
   if (learning.statusOf(skill) === 'locked') return
-  if (learning.plansFor(skill.id).length || learning.statusOf(skill) === 'mastered') {
+  if (canOpenPlan(skill)) {
     learning.openSkillPlan(skill.id)
     return
   }
-  generatingSkillId.value = skill.id
-  planError.value = ''
-  try {
-    const problems = await ai.generateSkillPlan(skill)
-    await learning.startSkillPlan(skill, problems)
-  } catch (error) {
-    planError.value = String(error)
-  } finally {
-    generatingSkillId.value = null
-  }
+  await generatePlan(skill.id)
 }
 
-async function generateAnotherPlan() {
-  if (!selectedSkill.value || generatingSkillId.value) return
-  generatingSkillId.value = selectedSkill.value.id
+async function generatePlan(skillId: string) {
+  if (learning.generatingSkillId) return
   planError.value = ''
+  learning.openSkillPlan(skillId)
   try {
-    const problems = await ai.generateSkillPlan(selectedSkill.value)
-    await learning.startSkillPlan(selectedSkill.value, problems)
-    selectedPageIndex.value = Math.max(0, learning.plansFor(selectedSkill.value.id).length - 1)
+    await learning.generateSkillPlan(skillId, ai.generateSkillPlan)
   } catch (error) {
-    planError.value = String(error)
-  } finally {
-    generatingSkillId.value = null
+    planError.value = `${SKILL_BY_ID.get(skillId)?.name ?? skillId}题单生成失败。 ${String(error)}`
   }
 }
 
@@ -72,7 +66,7 @@ function statusText(skill: SkillNode) {
   const status = learning.statusOf(skill)
   const pages = learning.plansFor(skill.id)
   const progress = learning.planProgress(skill.id, Math.max(0, pages.length - 1))
-  if (generatingSkillId.value === skill.id) return 'AI 正在生成题单…'
+  if (learning.generatingSkillId === skill.id) return 'AI 正在生成题单…'
   if (status === 'locked') return '🔒 未解锁'
   if (status === 'available') return '○ 开始学习'
   if (status === 'skipped') return '⏭ 已跳过 · 题目未完成'
@@ -102,6 +96,21 @@ function importSelectedPlan() {
   problemSets.importPlan(`${selectedSkill.value.name} · 技能树题单 ${selectedPageIndex.value + 1}`, selectedPlanProblems.value)
   planImportNotice.value = '已导入左侧题单'
   window.setTimeout(() => { planImportNotice.value = '' }, 2200)
+}
+
+async function deleteCurrentPlanPage() {
+  const skill = selectedSkill.value
+  const plan = selectedPlan.value
+  if (!skill || !plan || learning.isDeletingPlanPage) return
+  const page = selectedPageIndex.value + 1
+  if (!window.confirm(`确认删除「${skill.name}」的第 ${page} 页题单吗？`)) return
+
+  planError.value = ''
+  try {
+    await learning.deleteSkillPlanPage(skill.id, plan)
+  } catch (error) {
+    planError.value = `删除题单失败。 ${String(error)}`
+  }
 }
 
 async function openSkillFromOverview(skill: SkillNode) {
@@ -143,14 +152,14 @@ onMounted(() => learning.init())
         </div>
       </div>
     </section>
-    <div v-if="planError" class="plan-error">{{ planError }}</div>
+    <div v-if="planError && !selectedSkill" class="plan-error">{{ planError }}</div>
 
     <main class="skill-levels">
       <section v-for="level in levels" :key="level" class="skill-level">
         <div class="skill-level__label">阶段 {{ level + 1 }}</div>
         <div class="skill-level__nodes">
           <article v-for="skill in SKILL_TREE.filter((item) => item.level === level)" :key="skill.id" class="skill-node-wrap">
-            <button class="skill-node" :class="[`skill-node--${learning.statusOf(skill)}`, { 'skill-node--stale': learning.skillFreshness(skill.id).level === 'stale' }]" :disabled="learning.statusOf(skill) === 'locked' || generatingSkillId === skill.id" @click="handleSkill(skill)">
+            <button class="skill-node" :class="[`skill-node--${learning.statusOf(skill)}`, { 'skill-node--stale': learning.skillFreshness(skill.id).level === 'stale' }]" :disabled="learning.statusOf(skill) === 'locked' || (learning.generatingSkillId !== null && !canOpenPlan(skill))" @click="handleSkill(skill)">
               <span class="skill-node__status">{{ statusText(skill) }}</span>
               <span v-if="learning.skillFreshness(skill.id).level === 'stale'" class="skill-node__stale" :title="'最近一次相关练习：' + learning.skillFreshness(skill.id).label">⚠ {{ learning.skillFreshness(skill.id).label }}</span>
               <strong>{{ skill.name }}</strong><small>{{ skill.category }}</small><p>{{ skill.description }}</p>
@@ -171,18 +180,23 @@ onMounted(() => learning.init())
         <header>
           <div><small>{{ selectedSkill.category }}</small><h2>{{ selectedSkill.name }} · 学习题单</h2></div>
           <div class="plan-card__actions">
-            <button class="plan-generate" :disabled="generatingSkillId === selectedSkill.id" @click="generateAnotherPlan">{{ generatingSkillId === selectedSkill.id ? 'AI 生成中…' : '＋ 新生成题单' }}</button>
+            <button class="plan-generate" :disabled="learning.generatingSkillId !== null" @click="generatePlan(selectedSkill.id)">{{ learning.generatingSkillId === selectedSkill.id ? 'AI 生成中…' : '＋ 新生成题单' }}</button>
             <button v-if="selectedPlan" class="plan-import" @click="importSelectedPlan">{{ planImportNotice || '导入到题单' }}</button>
             <button class="plan-close" aria-label="关闭" @click="learning.closeSkillPlan">×</button>
           </div>
         </header>
+        <div v-if="planError" class="plan-error">{{ planError }}</div>
         <div v-if="selectedPlans.length" class="plan-pager">
-          <button :disabled="selectedPageIndex <= 0" @click="selectedPageIndex--"><UiIcon name="chevron-left" /> 上一页</button>
-          <span>第 {{ selectedPageIndex + 1 }} / {{ selectedPlans.length }} 页</span>
-          <button :disabled="selectedPageIndex >= selectedPlans.length - 1" @click="selectedPageIndex++">下一页 <UiIcon name="chevron-right" /></button>
+          <div class="plan-pager__navigation">
+            <button :disabled="selectedPageIndex <= 0" @click="selectedPageIndex--"><UiIcon name="chevron-left" /> 上一页</button>
+            <span>第 {{ selectedPageIndex + 1 }} / {{ selectedPlans.length }} 页</span>
+            <button :disabled="selectedPageIndex >= selectedPlans.length - 1" @click="selectedPageIndex++">下一页 <UiIcon name="chevron-right" /></button>
+          </div>
+          <button v-if="selectedPlan" class="plan-delete" :disabled="learning.isDeletingPlanPage" @click="deleteCurrentPlanPage">删除该页</button>
         </div>
         <p v-if="selectedPlan">本页完成 {{ selectedPlanProgress.solved }}/{{ selectedPlanProgress.total }} 道 · {{ new Date(selectedPlan.generatedAt).toLocaleDateString() }} 生成；任意一页全部完成后点亮知识点。<span class="freshness" :class="`freshness--${learning.skillFreshness(selectedSkill.id).level}`">{{ learning.skillFreshness(selectedSkill.id).label }}</span></p>
-        <p v-else>这是旧版本保留的历史掌握记录，尚未生成 AI 题单。</p>
+        <p v-else-if="learning.generatingSkillId === selectedSkill.id" role="status">正在生成学习题单…</p>
+        <p v-else>当前还没有学习题单。</p>
         <ol v-if="selectedPlan" class="plan-list">
           <li v-for="problem in selectedPlanProblems" :key="`${problem.platform}:${problem.id}`" :class="{ solved: learning.isSolved(`${problem.platform}:${problem.id}`) }">
             <span class="plan-list__check">{{ learning.isSolved(`${problem.platform}:${problem.id}`) ? '✓' : '' }}</span>
@@ -221,7 +235,22 @@ onMounted(() => learning.init())
 .overview-entry { border-color: var(--color-tone-3b6e90); background: var(--color-accent-surface-hover); color: var(--color-tone-d7efff); > div small { color: var(--color-tone-82a9c2); } }
 .plan-card { width: min(820px, 92vw); max-height: 86vh; overflow: auto; padding: 20px; border: 1px solid var(--color-tone-4b4b4b); border-radius: 10px; background: var(--color-bg-panel); box-shadow: 0 18px 60px var(--color-tone-0009); > header { display: flex; justify-content: space-between; align-items: flex-start; h2 { margin: 3px 0 0; } small { color: var(--color-text-muted); } } > p { color: var(--color-tone-9e9e9e); font-size: 12px; } }
 .plan-card__actions { display: flex; align-items: center; gap: 8px; }.plan-import, .plan-generate { padding: 7px 10px; border: 1px solid var(--color-tone-3b6e90); border-radius: 4px; background: var(--color-accent-surface-hover); color: var(--color-accent-text); cursor: pointer; &:disabled { opacity: .5; cursor: wait; } }.plan-generate { border-color: var(--color-tone-4c7d4d); background: var(--color-tone-203b27); color: var(--color-tone-9fdaa7); }.plan-close { border: 0; background: transparent; color: var(--color-text-soft); font-size: 24px; cursor: pointer; }
-.plan-pager { display: flex; align-items: center; justify-content: center; gap: 12px; margin: 14px 0 4px; button { padding: 5px 9px; border: 1px solid var(--color-border-control); border-radius: 4px; background: var(--color-bg-subtle); color: var(--color-tone-ccc); cursor: pointer; &:disabled { opacity: .35; cursor: default; } } span { min-width: 86px; color: var(--color-text-secondary); font-size: 11px; text-align: center; } }
+.plan-pager {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+  margin: 14px 0 4px;
+  button { padding: 5px 9px; border: 1px solid var(--color-border-control); border-radius: 4px; background: var(--color-bg-subtle); color: var(--color-tone-ccc); cursor: pointer; &:disabled { opacity: .35; cursor: default; } }
+  span { min-width: 86px; color: var(--color-text-secondary); font-size: 11px; text-align: center; }
+  &__navigation { grid-column: 2; display: flex; align-items: center; gap: 12px; }
+  .plan-delete { grid-column: 3; justify-self: end; white-space: nowrap; border-color: var(--color-danger); color: var(--color-danger); &:hover:not(:disabled) { background: var(--color-danger-surface); } }
+}
+@media (max-width: 560px) {
+  .plan-pager { grid-template-columns: 1fr auto; }
+  .plan-pager__navigation { grid-column: 1; flex-wrap: wrap; }
+  .plan-pager .plan-delete { grid-column: 2; }
+}
 .freshness { display: inline-block; margin-left: 8px; padding: 2px 6px; border-radius: 3px; background: var(--color-bg-subtle); color: var(--color-text-soft); &--fresh { color: var(--color-success); } &--aging { color: var(--color-warning); } &--stale { color: var(--color-tone-f0b45a); background: var(--color-tone-44351e); } }
 .plan-list { display: flex; flex-direction: column; gap: 7px; padding: 0; list-style: none; li { display: grid; grid-template-columns: 22px 1fr auto; gap: 9px; align-items: center; padding: 10px; border: 1px solid var(--color-border); border-radius: 6px; background: var(--color-bg-app); &.solved { border-color: var(--color-tone-31734c); background: var(--color-tone-19271e); } > div strong { display: block; color: var(--color-text-strong); font-size: 13px; } > div small { color: var(--color-text-muted); font-size: 10px; } > div p { margin: 4px 0 0; color: var(--color-text-soft); font-size: 11px; } > button { padding: 7px 10px; border: 1px solid var(--color-tone-3b6e90); border-radius: 4px; background: var(--color-accent-surface-hover); color: var(--color-accent-text); cursor: pointer; } } &__check { display: inline-flex; align-items: center; justify-content: center; width: 17px; height: 17px; border: 1px solid var(--color-tone-3b9a60); border-radius: 3px; color: var(--color-tone-54d187); font-size: 11px; } }
 </style>

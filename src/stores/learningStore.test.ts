@@ -25,7 +25,7 @@ describe('AtCoder completion in skill plans', () => {
   it('checks off an uppercase plan entry after recording a lowercase AC', async () => {
     const learning = useLearningStore()
     learning.profile.masteredSkills = ['complexity', 'sorting']
-    await learning.startSkillPlan(skill, [problem])
+    await learning.generateSkillPlan(skill.id, async () => [problem])
     expect(learning.planProgress(skill.id)).toEqual({ solved: 0, total: 1 })
 
     await learning.recordAccepted('atcoder:abc399_a', [])
@@ -52,5 +52,40 @@ describe('AtCoder completion in skill plans', () => {
     expect(learning.planProgress(skill.id)).toEqual({ solved: 1, total: 1 })
     expect(learning.statusOf(skill)).toBe('mastered')
     expect(learning.isSolved('codeforces:ABC399_A')).toBe(false)
+  })
+
+  it('removes the last page from both storage formats without clearing solved problems or other skills', async () => {
+    const plan = { skillId: skill.id, generatedAt: 1, problems: [problem] }
+    const otherPlan = { ...plan, skillId: 'dsu' }
+    vi.mocked(invoke).mockResolvedValueOnce({
+      solvedProblems: ['atcoder:abc399_a'],
+      masteredSkills: ['complexity', 'sorting'],
+      skillPlans: { [skill.id]: plan, dsu: otherPlan },
+    })
+    const learning = useLearningStore()
+    await learning.init()
+    await learning.deleteSkillPlanPage(skill.id, learning.plansFor(skill.id)[0]!)
+
+    expect(learning.plansFor(skill.id)).toEqual([])
+    expect(learning.isSolved('atcoder:abc399_a')).toBe(true)
+    expect(invoke).toHaveBeenLastCalledWith('save_learning_profile', {
+      profile: expect.objectContaining({
+        skillPlans: { dsu: otherPlan },
+        skillPlanPages: { dsu: [otherPlan] },
+      }),
+    })
+  })
+
+  it('restores the removed page when saving fails', async () => {
+    const learning = useLearningStore()
+    learning.profile.masteredSkills = ['complexity', 'sorting']
+    await learning.generateSkillPlan(skill.id, async () => [problem])
+    const [plan] = learning.plansFor(skill.id)
+    vi.mocked(invoke).mockRejectedValueOnce(new Error('Could not save'))
+    await expect(learning.deleteSkillPlanPage(skill.id, plan!)).rejects.toThrow('Could not save')
+
+    expect(learning.plansFor(skill.id)).toEqual([plan])
+    expect(learning.profile.skillPlans[skill.id]).toEqual(plan)
+    expect(learning.isDeletingPlanPage).toBe(false)
   })
 })

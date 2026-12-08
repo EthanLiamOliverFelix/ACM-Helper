@@ -22,6 +22,8 @@ export type SkillFreshness = {
 export const useLearningStore = defineStore('learning', () => {
   const profile = ref<LearningProfile>({ solvedProblems: [], learningSkills: [], masteredSkills: [], skippedSkills: [], updatedAt: 0, skillEvidence: {}, skillPlans: {}, skillPlanPages: {}, skillLastPracticedAt: {} })
   const selectedSkillId = ref<string | null>(null)
+  const generatingSkillId = ref<string | null>(null)
+  const isDeletingPlanPage = ref(false)
   const initialized = ref(false)
   const contestUrl = ref('')
   const contestAnalysis = ref<ContestAnalysis | null>(null)
@@ -50,9 +52,20 @@ export const useLearningStore = defineStore('learning', () => {
     return skill.prerequisites.filter((id) => !mastered.value.has(id) && !skipped.value.has(id)).map((id) => SKILL_BY_ID.get(id)!).filter(Boolean)
   }
 
-  async function persist() {
+  let pendingSave = Promise.resolve()
+
+  function persist(restore?: () => void) {
     profile.value.updatedAt = Date.now()
-    await invoke('save_learning_profile', { profile: profile.value })
+    const save = pendingSave.then(async () => {
+      try {
+        await invoke('save_learning_profile', { profile: profile.value })
+      } catch (error) {
+        restore?.()
+        throw error
+      }
+    })
+    pendingSave = save.catch(() => {})
+    return save
   }
 
   async function init() {
@@ -134,22 +147,54 @@ export const useLearningStore = defineStore('learning', () => {
     await persist()
   }
 
-  async function startSkillPlan(skill: SkillNode, problems: SkillPlanProblem[]) {
-    if (statusOf(skill) === 'locked') return
-    const plan = { skillId: skill.id, generatedAt: Date.now(), problems }
-    const pages = [...plansFor(skill.id), plan]
-    profile.value.skillPlans = {
-      ...profile.value.skillPlans,
-      [skill.id]: plan,
+  async function generateSkillPlan(skillId: string, generateProblems: (skill: SkillNode) => Promise<SkillPlanProblem[]>) {
+    const skill = SKILL_BY_ID.get(skillId)
+    if (!skill || generatingSkillId.value || statusOf(skill) === 'locked') return
+
+    generatingSkillId.value = skillId
+    try {
+      const problems = await generateProblems(skill)
+      const plan = { skillId, generatedAt: Date.now(), problems }
+      replacePlanPages(skillId, [...plansFor(skillId), plan])
+      await persist()
+    } finally {
+      generatingSkillId.value = null
     }
-    profile.value.skillPlanPages = {
-      ...profile.value.skillPlanPages,
-      [skill.id]: pages,
+  }
+
+  function replacePlanPages(skillId: string, pages: SkillLearningPlan[]) {
+    const latestPlan = pages[pages.length - 1]
+    const skillPlans = { ...profile.value.skillPlans }
+    const skillPlanPages = { ...profile.value.skillPlanPages }
+    if (latestPlan) {
+      skillPlans[skillId] = latestPlan
+      skillPlanPages[skillId] = pages
+    } else {
+      delete skillPlans[skillId]
+      delete skillPlanPages[skillId]
+      profile.value.learningSkills = profile.value.learningSkills.filter((id) => id !== skillId)
     }
-    if (!profile.value.learningSkills.includes(skill.id)) profile.value.learningSkills = [...profile.value.learningSkills, skill.id]
-    selectedSkillId.value = skill.id
+    profile.value.skillPlans = skillPlans
+    profile.value.skillPlanPages = skillPlanPages
     reconcilePlanMastery()
-    await persist()
+  }
+
+  async function deleteSkillPlanPage(skillId: string, plan: SkillLearningPlan) {
+    const pages = plansFor(skillId)
+    const index = pages.indexOf(plan)
+    if (isDeletingPlanPage.value || index < 0) return
+
+    isDeletingPlanPage.value = true
+    try {
+      replacePlanPages(skillId, pages.filter((_, pageIndex) => pageIndex !== index))
+      await persist(() => {
+        const restoredPages = [...plansFor(skillId)]
+        restoredPages.splice(index, 0, plan)
+        replacePlanPages(skillId, restoredPages)
+      })
+    } finally {
+      isDeletingPlanPage.value = false
+    }
   }
 
   function openSkillPlan(skillId: string) { selectedSkillId.value = skillId }
@@ -288,5 +333,5 @@ export const useLearningStore = defineStore('learning', () => {
     }
   }
 
-  return { profile, selectedSkillId, initialized, contestUrl, contestAnalysis, isAnalyzing, error, mastered, skipped, progress, init, statusOf, unmetPrerequisites, plansFor, startSkillPlan, openSkillPlan, closeSkillPlan, planProgress, skillFreshness, toggleSkillSkipped, toggleSolved, isSolved, markSolved, recordAccepted, skillsForTags, knowledgeForTags, analyzeContest, analyzeContestProblems }
+  return { profile, selectedSkillId, generatingSkillId, isDeletingPlanPage, initialized, contestUrl, contestAnalysis, isAnalyzing, error, mastered, skipped, progress, init, statusOf, unmetPrerequisites, plansFor, generateSkillPlan, deleteSkillPlanPage, openSkillPlan, closeSkillPlan, planProgress, skillFreshness, toggleSkillSkipped, toggleSolved, isSolved, markSolved, recordAccepted, skillsForTags, knowledgeForTags, analyzeContest, analyzeContestProblems }
 })

@@ -3,6 +3,8 @@
 ACM Helper 是一个面向算法竞赛与日常刷题的本地优先桌面工作台，使用 Vue 3、
 Monaco Editor、Rust 与 Tauri 2 开发。
 
+[快速演示 · 用三组边界样例走完评测与调试](docs/workbench-demo.md)
+
 > 本项目是独立的社区项目，与 Codeforces、洛谷、AtCoder 或其他在线评测平台
 > 不存在从属、合作或官方认可关系。
 
